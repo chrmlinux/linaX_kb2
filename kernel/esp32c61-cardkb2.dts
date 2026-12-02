@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * M5Stack Unit CardKB2 — Espressif ESP32-C61
+ *
+ * CPU:     single RV32IMAC at 120 MHz (M-mode, no S-mode)
+ * RAM:     320 KB internal SRAM at 0x40800000 (no PSRAM)
+ * Flash:   4 MB in-package, XIP cache window at 0x42000000
+ * UART0:   0x60000000, INTMTX source 40
+ * SYSTIMER: 0x6000A000, 16 MHz (XTAL 40 MHz / 2.5), INTMTX source 52
+ * CLIC:    control block 0x20801000, INTMTX core0 at 0x60010000
+ *
+ * The kernel runs XIP from the flash window (XIP_PHYS_ADDR
+ * 0x42050000 = flash offset 0x50000); only data/bss live in SRAM.
+ * Layout (4 MB flash): bootloader/table/shim below 0x50000,
+ * kernel 0x50000-0x200000, rootfs (romfs on mtd-rom) at 0x200000.
+ */
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	model = "M5Stack Unit CardKB2";
+	compatible = "m5stack,cardkb2", "espressif,esp32c61";
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <16000000>;
+
+		CPU0: cpu@0 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <0>;
+			riscv,isa = "rv32imac";
+			mmu-type = "riscv,none";
+			status = "okay";
+
+			CPU0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+	};
+
+	memory@40800000 {
+		device_type = "memory";
+		reg = <0x40800000 0x50000>; /* 320 KB SRAM */
+	};
+
+	/* XTAL fixed-rate clock at 40 MHz; UART SCLK source. */
+	xtal_clk: xtal-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <40000000>;
+		clock-output-names = "xtal";
+	};
+
+	aliases {
+		serial0 = &usbjtag;
+		serial1 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "earlycon console=ttyGS0 loglevel=8 root=mtd:rootfs rootfstype=romfs slub_max_order=0";
+	};
+
+	soc: soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+
+		/*
+		 * CLIC: 240 slots x 4 bytes. Slots 16-239 are for
+		 * peripheral sources routed via the interrupt matrix.
+		 * reg[0]: CLIC control registers (0x20801000)
+		 * reg[1]: INTMTX core-0 base (0x60010000)
+		 * #interrupt-cells = 3: <clic_slot intmtx_source trigger>
+		 */
+		clic0: interrupt-controller@20801000 {
+			compatible = "espressif,esp32p4-clic";
+			reg = <0x20801000 0x3c0>,
+			      <0x60010000 0x200>;
+			interrupt-controller;
+			#interrupt-cells = <3>;
+		};
+
+		/*
+		 * SYSTIMER: 52-bit counter at 16 MHz.
+		 * Alarm 0 -> INTMTX source 52 -> CLIC slot 17.
+		 * Level-triggered (SYSTIMER_LL_INT_LEVEL = 1 on C61).
+		 */
+		systimer: timer@6000a000 {
+			compatible = "espressif,esp32p4-systimer";
+			reg = <0x6000a000 0x100>;
+			interrupts-extended = <&clic0 17 52 IRQ_TYPE_LEVEL_HIGH>;
+			status = "okay";
+		};
+
+		/*
+		 * UART0: INTMTX source 40 -> CLIC slot 18, level.
+		 * Clock: 40 MHz XTAL. The boot shim leaves UART0
+		 * configured at 115200 8N1; earlycon inherits it.
+		 */
+		uart0: serial@60000000 {
+			compatible = "esp,esp32c61-uart", "esp,esp32p4-uart";
+			reg = <0x60000000 0x1000>;
+			interrupts-extended = <&clic0 18 40 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal_clk>;
+			/* LINAX kb2: disabled. With COMMON_CLK off there is
+			 * no clock provider, so the UART driver defers its
+			 * probe forever and the deferred-probe work churns
+			 * memory during boot. The console is the USB ACM. */
+			status = "disabled";
+		};
+
+		/*
+		 * USB Serial/JTAG: INTMTX source 44 -> CLIC slot 19,
+		 * level.  Register block is identical to the ESP32-S3
+		 * ACM peripheral; the console lives here so a single
+		 * USB-C cable serves flashing and the Linux console.
+		 * The shim leaves the peripheral clocked and enumerated;
+		 * the driver only touches the FIFO/interrupt registers.
+		 */
+		usbjtag: usbjtag@6000f000 {
+			compatible = "esp,esp32c61-acm";
+			reg = <0x6000f000 0x1000>;
+			interrupts-extended = <&clic0 19 44 IRQ_TYPE_LEVEL_HIGH>;
+			status = "okay";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* LINAX kb2: the app_pool (4 KB NOMMU mmap pool) and the
+		 * kdiag trap-forensics reservations are removed (+2 pages).
+		 * The mmap path falls back to alloc_pages_exact, and all
+		 * kdiag writers (entry.S forensics, the CLIC pop dispatch
+		 * -- mode 0 on hardware -- and the C free-page markers)
+		 * were removed with the page. */
+
+		/*
+		 * LINAX C61: the boot shim's clic-test record page
+		 * (CT_REC, written with 0xc61dXXXX magics) and the
+		 * probe page (CT_PROBE).  These were inside the
+		 * buddy zone unreserved: the allocator handed the
+		 * record page out and its magic values were later
+		 * dereferenced as slab freelist pointers
+		 * (load access fault in ___slab_alloc, badaddr
+		 * 0xc61dec).  Reserve both pages in full.
+		 */
+
+		/* LINAX kb2: ctprobe reservation removed (+1 page). The page
+		 * is only used by the boot shim before the kernel starts;
+		 * the kdiag reservation below keeps the diag range out. */
+	};
+
+	/*
+	 * Rootfs partition in the flash XIP window, read directly
+	 * as an MTD ROM device (romfs, FLAT XIP userspace).
+	 * Flash offset 0x200000 -> window 0x42200000, 0x1F0000 long.
+	 */
+	flash@42200000 {
+		compatible = "mtd-rom";
+		reg = <0x42200000 0x1f0000>;
+		bank-width = <4>;
+		linux,mtd-name = "rootfs";
+	};
+};

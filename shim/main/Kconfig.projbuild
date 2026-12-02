@@ -1,0 +1,19 @@
+menu "LinaX(C61) boot shim"
+
+config LINAX_SHIM_DEBUG
+	bool "Boot diagnostics (CLIC test suite and SRAM dumps)"
+	default n
+	help
+	  Run the bring-up diagnostics in app_main before handing
+	  over to the kernel: the CLIC mret test suite, the SRAM
+	  trap-record / printk-ring / tee-ring / stack / ct-probe /
+	  kernel-diag dumps, the MMU entry check with test copy,
+	  the handover breadcrumb and the SRAM trampoline install.
+
+	  These were needed while the C61 trap return path was
+	  being proven.  The production kernel does not consume
+	  any of them, so this defaults to off: the shim maps the
+	  kernel and rootfs, checks the image magic and jumps.
+	  Enable only when debugging the boot path itself.
+
+endmenu
